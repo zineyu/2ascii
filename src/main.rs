@@ -4,32 +4,83 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use image::{ImageReader, Rgb, RgbImage};
-
+use walkdir::WalkDir;
+const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "avif",
+];
 const ASCII_RAMP: &[u8] =
     b" .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
 
-const CHAR_ASPECT_RATIO: usize = 4;
-
-const MAX_WIDTH: usize = 800;
-
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
+
+struct ConvertCxt {
+    char_aspect_ratio: usize,
+    max_width: usize,
+}
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Cli {
     input: PathBuf,
+    #[arg(long, default_value_t = 4)]
+    char_aspect_ratio: usize,
+    #[arg(long, default_value_t = 800)]
+    max_width: usize,
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    #[arg(short)]
+    invert: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let image = load_rgb_image(&cli.input)?;
     let ramp_map = build_ramp_map();
 
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    write_ascii(&image, &ramp_map, &mut out)?;
+    let convert_cxt = ConvertCxt {
+        char_aspect_ratio: cli.char_aspect_ratio,
+        max_width: cli.max_width,
+    };
 
+    let mut stdout = io::stdout();
+
+    let mut inputs: Vec<PathBuf> = Vec::new();
+
+    if cli.input.is_dir() {
+        inputs.extend(
+            WalkDir::new(cli.input)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| IMAGE_EXTS.contains(&ext))
+                        .unwrap_or(false)
+                })
+                .map(|e| e.into_path()),
+        )
+    } else {
+        inputs.push(cli.input);
+    }
+
+    let res: Vec<Result<()>> = inputs
+        .iter()
+        .map(|e| once(e, &ramp_map, &mut stdout, &convert_cxt))
+        .collect();
+
+    Ok(())
+}
+
+fn once<W: Write>(
+    input: &PathBuf,
+    ramp_map: &[u8; 256],
+    out: &mut W,
+    convert_cxt: &ConvertCxt,
+) -> Result<()> {
+    let image = load_rgb_image(&input)?;
+    write_ascii(&image, &ramp_map, out, convert_cxt)?;
     Ok(())
 }
 
@@ -51,12 +102,17 @@ fn luma(pixel: &Rgb<u8>) -> u8 {
     ((r * 77 + g * 150 + b * 29) >> 8) as u8
 }
 
-fn write_ascii<W: Write>(image: &RgbImage, ramp_map: &[u8; 256], out: &mut W) -> io::Result<()> {
+fn write_ascii<W: Write>(
+    image: &RgbImage,
+    ramp_map: &[u8; 256],
+    out: &mut W,
+    convert_cxt: &ConvertCxt,
+) -> io::Result<()> {
     let src_w = image.width() as usize;
     let src_h = image.height() as usize;
 
-    let dst_w = min(src_w, MAX_WIDTH);
-    let dst_h = (src_h * dst_w / (src_w * CHAR_ASPECT_RATIO)).max(1);
+    let dst_w = min(src_w, convert_cxt.max_width);
+    let dst_h = (src_h * dst_w / (src_w * convert_cxt.char_aspect_ratio)).max(1);
 
     let src_columns: Vec<u32> = (0..dst_w).map(|x| (x * src_w / dst_w) as u32).collect();
 
